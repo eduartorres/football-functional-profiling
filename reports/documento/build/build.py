@@ -6,6 +6,7 @@ para una composición compacta y reemplaza todo su contenido. La salida tiene si
 Uso: python reports/documento/build/build.py
 """
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import docx
 from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK, WD_TAB_ALIGNMENT, WD_TAB_LEADER
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Emu, Inches, Pt, RGBColor, Twips
@@ -80,6 +81,54 @@ spacing(ST["Heading 3"], 6, 2, 1.0, keep=True)
 set_font(ST["List Bullet"], 11)
 spacing(ST["List Bullet"], 0, 2, 1.15)
 
+# índices: títulos, tablas y figuras en orden de aparición, para la tabla de contenido y las listas
+HEADS, TABLES, FIGURES = [], [], []
+# páginas de cada entrada, calculadas al renderizar el documento (build_toc.py); sin ellas se deja 0
+PAGES_FILE = HERE / "toc_pages.json"
+PAGES = json.loads(PAGES_FILE.read_text(encoding="utf-8")) if PAGES_FILE.exists() else {}
+MARK = (
+    "--mark" in sys.argv
+)  # primera pasada: marca las entradas del índice para no confundirlas con el cuerpo
+
+
+def fld(par, instr, cached="", bold=None):
+    """Campo de Word (SEQ, TOC) con su resultado en caché, para que se vea aunque no se actualice."""
+
+    def r(tag, **attrs):
+        run = OxmlElement("w:r")
+        if bold:
+            rpr = OxmlElement("w:rPr")
+            rpr.append(OxmlElement("w:b"))
+            run.append(rpr)
+        el = OxmlElement(tag)
+        for k, v in attrs.items():
+            el.set(qn(k), v)
+        run.append(el)
+        par._p.append(run)
+        return el
+
+    r("w:fldChar", **{"w:fldCharType": "begin"})
+    it = r("w:instrText", **{"xml:space": "preserve"})
+    it.text = f" {instr} "
+    r("w:fldChar", **{"w:fldCharType": "separate"})
+    if cached:
+        t = r("w:t", **{"xml:space": "preserve"})
+        t.text = cached
+    r("w:fldChar", **{"w:fldCharType": "end"})
+
+
+def caption(par, label, number, title, store):
+    """Leyenda numerada con un campo SEQ, para que Word pueda armar la lista de tablas o de figuras."""
+    r = par.add_run(f"{label} ")
+    r.bold = True
+    fld(par, f"SEQ {label} \\* ARABIC", str(number), bold=True)
+    r = par.add_run(". ")
+    r.bold = True
+    r = par.add_run(title)
+    r.italic = True
+    store.append(f"{label} {number}. {title}")
+
+
 TOKEN = re.compile(r"(\*\*.+?\*\*|\*.+?\*)")
 
 
@@ -143,11 +192,15 @@ def add_table(spec):
         sec = doc.add_section(WD_SECTION.NEW_PAGE)
         set_landscape(sec, True)
     cap = doc.add_paragraph(style="Normal")
-    m = re.match(r"(Tabla [A-Z]?\d+\.)\s*(.*)", spec["caption"])
-    r = cap.add_run(m.group(1) + " ")
-    r.bold = True
-    r = cap.add_run(m.group(2))
-    r.italic = True
+    m = re.match(r"Tabla ([A-Z]?)(\d+)\.\s*(.*)", spec["caption"])
+    if m.group(1):
+        # tablas de anexos (A1, D1): numeración propia, fuera de la lista de tablas
+        r = cap.add_run(f"Tabla {m.group(1)}{m.group(2)}. ")
+        r.bold = True
+        r = cap.add_run(m.group(3))
+        r.italic = True
+    else:
+        caption(cap, "Tabla", int(m.group(2)), m.group(3), TABLES)
     cap.paragraph_format.keep_with_next = True
     cap.paragraph_format.space_before = Pt(6)
     cap.paragraph_format.space_after = Pt(3)
@@ -224,8 +277,10 @@ for kind, val in C:
         mp.paragraph_format.space_after = Pt(1)
     elif kind == "h1":
         doc.add_paragraph(val, style="Heading 1")
+        HEADS.append((1, val))
     elif kind == "h2":
         doc.add_paragraph(val, style="Heading 2")
+        HEADS.append((2, val))
     elif kind == "h3":
         doc.add_paragraph(val, style="Heading 3")
     elif kind == "p":
@@ -252,12 +307,72 @@ for kind, val in C:
         ip.add_run().add_picture(str(img), width=Inches(val.get("width", 6.5)))
         cap = doc.add_paragraph(style="Normal")
         cap.paragraph_format.space_after = Pt(8)
-        r = cap.add_run(val["caption"].split(".")[0] + ". ")
-        r.bold = True
-        r = cap.add_run(".".join(val["caption"].split(".")[1:]).strip())
-        r.italic = True
+        m = re.match(r"Figura (\d+)\.\s*(.*)", val["caption"])
+        caption(cap, "Figura", int(m.group(1)), m.group(2), FIGURES)
     elif kind == "pagebreak":
         doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+    elif kind == "toc":
+        toc_anchor = doc.add_paragraph()
+
+
+def index_block(anchor, title, instr, entries):
+    """Título y entradas de un índice, insertados antes del ancla; cada entrada lleva su página en caché."""
+    width = Inches(8.5) - final_sectpr_margins()
+    t = doc.add_paragraph(title, style="TOC Heading")
+    set_font(t.style, 14.5, bold=True)
+    anchor._p.addprevious(t._p)
+    for i, (level, text) in enumerate(entries):
+        par = doc.add_paragraph(style="Normal")
+        par.alignment = WD_ALIGN_PARAGRAPH.LEFT
+        pf = par.paragraph_format
+        pf.space_after = Pt(2)
+        pf.left_indent = Inches(0.3 * (level - 1))
+        pf.tab_stops.add_tab_stop(width, WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
+        if i == 0:
+            # el campo abarca todas las entradas: Word lo regenera al abrir el documento
+            begin = OxmlElement("w:r")
+            fc = OxmlElement("w:fldChar")
+            fc.set(qn("w:fldCharType"), "begin")
+            begin.append(fc)
+            par._p.append(begin)
+            ir = OxmlElement("w:r")
+            it = OxmlElement("w:instrText")
+            it.set(qn("xml:space"), "preserve")
+            it.text = f" {instr} "
+            ir.append(it)
+            par._p.append(ir)
+            sep = OxmlElement("w:r")
+            fc = OxmlElement("w:fldChar")
+            fc.set(qn("w:fldCharType"), "separate")
+            sep.append(fc)
+            par._p.append(sep)
+        run = par.add_run(("§" if MARK else "") + text)
+        run.bold = level == 1 and instr.startswith("TOC \\o")
+        par.add_run("\t" + str(PAGES.get(text, 0)))
+        if i == len(entries) - 1:
+            end = OxmlElement("w:r")
+            fc = OxmlElement("w:fldChar")
+            fc.set(qn("w:fldCharType"), "end")
+            end.append(fc)
+            par._p.append(end)
+        anchor._p.addprevious(par._p)
+    gap = doc.add_paragraph()
+    anchor._p.addprevious(gap._p)
+
+
+def final_sectpr_margins():
+    sec = doc.sections[0]
+    return sec.left_margin + sec.right_margin
+
+
+index_block(toc_anchor, "Contenido", 'TOC \\o "1-2" \\h \\z \\u', HEADS)
+index_block(toc_anchor, "Lista de tablas", 'TOC \\h \\z \\c "Tabla"', [(1, x) for x in TABLES])
+index_block(toc_anchor, "Lista de figuras", 'TOC \\h \\z \\c "Figura"', [(1, x) for x in FIGURES])
+toc_anchor._p.getparent().remove(toc_anchor._p)
+# Word actualiza campos (índices y numeración) al abrir el documento
+upd = OxmlElement("w:updateFields")
+upd.set(qn("w:val"), "true")
+doc.settings.element.append(upd)
 
 # nombre fijo: cada reconstrucción reemplaza el mismo archivo
 out = str(HERE.parent / "Perfilamiento funcional de jugadores.docx")

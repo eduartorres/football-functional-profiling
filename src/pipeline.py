@@ -121,6 +121,12 @@ STAGES = [
         ["data/raw/statsbomb", EVENTS, PLAYERS],
     ),
     ("replication", "Replicación con StatsBomb", _call("src.evaluation.replication"), [STATSBOMB_WC]),
+    (
+        "review_checks",
+        "Análisis complementarios de la revisión del asesor (AMI, equivalencia, sensibilidad)",
+        _call("src.evaluation.review_checks"),
+        [STATSBOMB_WC],
+    ),
     ("profiles_final", "Perfiles finales en la temporada completa (D24)", _profiles_full, []),
     (
         "characterize",

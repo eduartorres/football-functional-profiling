@@ -36,25 +36,26 @@ LOC = ["loc_depth", "loc_width", "loc_sd_x", "loc_sd_y"]
 MIN_MINUTES = 270
 
 
-def represent(d: pd.DataFrame, hc: float) -> pd.DataFrame:
+def represent(d: pd.DataFrame, hc: float, cats: list[str] = CATS) -> pd.DataFrame:
     """Composición homologada (proporciones y clr) y bloque de localización de cada jugador."""
-    C = d[[f"cat_{c}" for c in CATS]].to_numpy(float)
+    C = d[[f"cat_{c}" for c in cats]].to_numpy(float)
     out = pd.DataFrame(
-        clr(multiplicative_replacement(C, hc)), columns=[f"clr_{c}" for c in CATS], index=d.index
+        clr(multiplicative_replacement(C, hc)), columns=[f"clr_{c}" for c in cats], index=d.index
     )
-    comp = pd.DataFrame(C / C.sum(1, keepdims=True), columns=[f"comp_{c}" for c in CATS], index=d.index)
+    comp = pd.DataFrame(C / C.sum(1, keepdims=True), columns=[f"comp_{c}" for c in cats], index=d.index)
     return pd.concat([out, comp, d[LOC]], axis=1)
 
 
 class Space:
-    def __init__(self, var=0.80):
-        self.var = var
+    def __init__(self, var=0.80, cats: list[str] = CATS):
+        self.var, self.cats = var, cats
 
     def fit(self, R):
-        cols = [f"clr_{c}" for c in CATS] + LOC
+        cats = self.cats
+        cols = [f"clr_{c}" for c in cats] + LOC
         X = R[cols].to_numpy(float)
         self.mu, self.sd = X.mean(0), np.where(X.std(0) > 0, X.std(0), 1)
-        self.w = np.array([1 / np.sqrt(len(CATS))] * len(CATS) + [1 / np.sqrt(len(LOC))] * len(LOC))
+        self.w = np.array([1 / np.sqrt(len(cats))] * len(cats) + [1 / np.sqrt(len(LOC))] * len(LOC))
         self.cols = cols
         self.pca = PCA(n_components=self.var, svd_solver="full").fit(self._z(R))
         return self
@@ -78,11 +79,8 @@ def knn_sets(X, k):
     return np.argsort(D, axis=1)[:, :k]
 
 
-def main() -> None:
-    cfg = load_config()
-    seed, hc = cfg["project"]["seed"], cfg["composition"]["zero_replacement_counts"]
-    _, conf = selected()
-    k = conf["k"]
+def linked_players(hc: float) -> pd.DataFrame:
+    """Jugadores del Mundial 2018 enlazados entre proveedores, con minutos suficientes en ambos."""
     src = path("interim") / "replication"
     w = pd.read_parquet(src / "wc2018_wyscout.parquet")
     s = pd.read_parquet(src / "wc2018_statsbomb.parquet")
@@ -95,9 +93,37 @@ def main() -> None:
     for suf in ("_w", "_s"):
         C = m[[f"cat_{c}{suf}" for c in CATS]].to_numpy(float)
         ok &= (C == 0).sum(1) * hc / np.maximum(C.sum(1), 1) < 1
-    m = m[ok].reset_index(drop=True)
-    W = represent(m.rename(columns=lambda c: c[:-2] if c.endswith("_w") else c), hc)
-    S = represent(m.rename(columns=lambda c: c[:-2] if c.endswith("_s") else c), hc)
+    return m[ok].reset_index(drop=True)
+
+
+def provider_views(m: pd.DataFrame, hc: float, cats: list[str] = CATS):
+    """Representación de los mismos jugadores con los datos de Wyscout y con los de StatsBomb."""
+    W = represent(m.rename(columns=lambda c: c[:-2] if c.endswith("_w") else c), hc, cats)
+    S = represent(m.rename(columns=lambda c: c[:-2] if c.endswith("_s") else c), hc, cats)
+    return W, S
+
+
+def congruence_and_ari(W, S, k: int, seed: int, cats: list[str] = CATS):
+    """Congruencia de Tucker de los componentes y ARI entre las particiones ajustadas en cada proveedor."""
+    sw, ss = Space(cats=cats).fit(W), Space(cats=cats).fit(S)
+    n = min(sw.pca.n_components_, ss.pca.n_components_)
+    A, B = sw.pca.components_[:n], ss.pca.components_[:n]
+    M = np.array([[abs(tucker(a, b)) for b in B] for a in A])
+    r, c = linear_sum_assignment(-M)
+    congr = [float(M[i, j]) for i, j in zip(r, c)]
+    Xw, Xs = sw.transform(W), ss.transform(S)
+    kw = KMeans(k, n_init=10, random_state=seed).fit(Xw)
+    ks = KMeans(k, n_init=10, random_state=seed).fit(Xs)
+    return sw, ss, congr, kw, ks, Xw, Xs
+
+
+def main() -> None:
+    cfg = load_config()
+    seed, hc = cfg["project"]["seed"], cfg["composition"]["zero_replacement_counts"]
+    _, conf = selected()
+    k = conf["k"]
+    m = linked_players(hc)
+    W, S = provider_views(m, hc)
 
     # acuerdo por variable
     var_rows = []
@@ -113,18 +139,8 @@ def main() -> None:
     V = pd.DataFrame(var_rows)
     V.to_csv(path("evaluation") / "replication_variables.csv", index=False)
 
-    # congruencia de cargas
-    sw, ss = Space().fit(W), Space().fit(S)
-    n = min(sw.pca.n_components_, ss.pca.n_components_)
-    A, B = sw.pca.components_[:n], ss.pca.components_[:n]
-    M = np.array([[abs(tucker(a, b)) for b in B] for a in A])
-    r, c = linear_sum_assignment(-M)
-    congr = [float(M[i, j]) for i, j in zip(r, c)]
-
-    # concordancia de perfiles
-    Xw, Xs = sw.transform(W), ss.transform(S)
-    kw = KMeans(k, n_init=10, random_state=seed).fit(Xw)
-    ks = KMeans(k, n_init=10, random_state=seed).fit(Xs)
+    # congruencia de cargas y concordancia de perfiles
+    sw, ss, congr, kw, ks, Xw, Xs = congruence_and_ari(W, S, k, seed)
     ari_own = adjusted_rand_score(kw.labels_, ks.labels_)
     Xs_in_w = sw.transform(S)
     ari_proj = adjusted_rand_score(kw.labels_, kw.predict(Xs_in_w))
