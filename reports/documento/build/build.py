@@ -204,7 +204,12 @@ def add_table(spec):
     cap.paragraph_format.keep_with_next = True
     cap.paragraph_format.space_before = Pt(6)
     cap.paragraph_format.space_after = Pt(3)
-    headers, rows, widths, fs = spec["headers"], spec["rows"], spec["widths"], spec["font"]
+    headers, rows, widths, fs = (
+        spec["headers"],
+        spec["rows"],
+        spec["widths"],
+        spec["font"],
+    )
     t = doc.add_table(rows=1 + len(rows), cols=len(headers))
     t.alignment = WD_TABLE_ALIGNMENT.CENTER
     t.autofit = False
@@ -315,46 +320,30 @@ for kind, val in C:
         toc_anchor = doc.add_paragraph()
 
 
-def index_block(anchor, title, instr, entries):
-    """Título y entradas de un índice, insertados antes del ancla; cada entrada lleva su página en caché."""
-    width = Inches(8.5) - final_sectpr_margins()
+def index_block(anchor, title, toc_style, entries):
+    """Título y entradas de un índice, insertados antes del ancla.
+
+    El índice es texto fijo con páginas calculadas por build_toc.py, no un campo TOC: Pages (Mac) regenera
+    los campos con su propio formato y desordena las páginas. Las leyendas conservan sus campos SEQ.
+    """
+    width = Inches(8.5) - final_sectpr_margins() - Inches(0.05)
     t = doc.add_paragraph(title, style="TOC Heading")
     set_font(t.style, 14.5, bold=True)
     anchor._p.addprevious(t._p)
-    for i, (level, text) in enumerate(entries):
+    for level, text in entries:
         par = doc.add_paragraph(style="Normal")
         par.alignment = WD_ALIGN_PARAGRAPH.LEFT
         pf = par.paragraph_format
         pf.space_after = Pt(2)
         pf.left_indent = Inches(0.3 * (level - 1))
         pf.tab_stops.add_tab_stop(width, WD_TAB_ALIGNMENT.RIGHT, WD_TAB_LEADER.DOTS)
-        if i == 0:
-            # el campo abarca todas las entradas: Word lo regenera al abrir el documento
-            begin = OxmlElement("w:r")
-            fc = OxmlElement("w:fldChar")
-            fc.set(qn("w:fldCharType"), "begin")
-            begin.append(fc)
-            par._p.append(begin)
-            ir = OxmlElement("w:r")
-            it = OxmlElement("w:instrText")
-            it.set(qn("xml:space"), "preserve")
-            it.text = f" {instr} "
-            ir.append(it)
-            par._p.append(ir)
-            sep = OxmlElement("w:r")
-            fc = OxmlElement("w:fldChar")
-            fc.set(qn("w:fldCharType"), "separate")
-            sep.append(fc)
-            par._p.append(sep)
         run = par.add_run(("§" if MARK else "") + text)
-        run.bold = level == 1 and instr.startswith("TOC \\o")
-        par.add_run("\t" + str(PAGES.get(text, 0)))
-        if i == len(entries) - 1:
-            end = OxmlElement("w:r")
-            fc = OxmlElement("w:fldChar")
-            fc.set(qn("w:fldCharType"), "end")
-            end.append(fc)
-            par._p.append(end)
+        run.bold = level == 1 and toc_style
+        num = par.add_run("\t" + str(PAGES.get(text, 0)))
+        for r_ in (run, num):
+            r_.font.name = SERIF
+            r_._r.get_or_add_rPr().get_or_add_rFonts().set(qn("w:eastAsia"), SERIF)
+            r_.font.size = Pt(11)
         anchor._p.addprevious(par._p)
     gap = doc.add_paragraph()
     anchor._p.addprevious(gap._p)
@@ -365,14 +354,10 @@ def final_sectpr_margins():
     return sec.left_margin + sec.right_margin
 
 
-index_block(toc_anchor, "Contenido", 'TOC \\o "1-2" \\h \\z \\u', HEADS)
-index_block(toc_anchor, "Lista de tablas", 'TOC \\h \\z \\c "Tabla"', [(1, x) for x in TABLES])
-index_block(toc_anchor, "Lista de figuras", 'TOC \\h \\z \\c "Figura"', [(1, x) for x in FIGURES])
+index_block(toc_anchor, "Contenido", True, HEADS)
+index_block(toc_anchor, "Lista de tablas", False, [(1, x) for x in TABLES])
+index_block(toc_anchor, "Lista de figuras", False, [(1, x) for x in FIGURES])
 toc_anchor._p.getparent().remove(toc_anchor._p)
-# Word actualiza campos (índices y numeración) al abrir el documento
-upd = OxmlElement("w:updateFields")
-upd.set(qn("w:val"), "true")
-doc.settings.element.append(upd)
 
 # nombre fijo: cada reconstrucción reemplaza el mismo archivo
 out = str(HERE.parent / "Perfilamiento funcional de jugadores.docx")
